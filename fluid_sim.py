@@ -1,9 +1,42 @@
 import argparse
 import math
 
-import cupy as cp
 import numpy as np
 import pygame
+
+import cuda_setup  # noqa: F401  注册 pip 版 CUDA DLL，须在 cupy 之前
+
+try:
+    import cupy as cp
+
+    # 实际跑一次随机数 + 逐元素核，确认 cuRAND / NVRTC 等 CUDA 库都能加载
+    cp.random.random(4, dtype=cp.float32)
+    float(cp.sin(cp.arange(4, dtype=cp.float32)).sum())
+    xp = cp
+    GPU = True
+except Exception:  # CuPy 不可用、缺 CUDA Toolkit 或没有 CUDA 设备 -> 回退到 NumPy
+    cp = None
+    xp = np
+    GPU = False
+
+_rng = np.random.default_rng()
+CPU_MAX_PARTICLES = 60_000  # CPU 模式下的粒子上限，保证帧率可用
+
+
+def rand_uniform(n: int):
+    if GPU:
+        return cp.random.random(n, dtype=cp.float32)
+    return _rng.random(n, dtype=np.float32)
+
+
+def rand_normal(scale: float, shape):
+    if GPU:
+        return cp.random.normal(0.0, scale, size=shape).astype(cp.float32)
+    return _rng.normal(0.0, scale, size=shape).astype(np.float32)
+
+
+def to_host(a) -> np.ndarray:
+    return cp.asnumpy(a) if GPU else a
 
 
 class ParticleSystem:
@@ -26,6 +59,8 @@ class ParticleSystem:
 
     @staticmethod
     def recommend_count(target_count: int) -> int:
+        if not GPU:
+            return min(target_count, CPU_MAX_PARTICLES)
         free_mem, _ = cp.cuda.runtime.memGetInfo()
         estimated_bytes = target_count * (2 * 4 + 2 * 4 + 2 * 4 + 4 + 4)
         # Keep a conservative headroom to avoid OOM spikes.
@@ -43,18 +78,18 @@ class ParticleSystem:
         cy = self.height * 0.42
         radius = min(self.width, self.height) * 0.24
 
-        r = cp.sqrt(cp.random.random(n, dtype=cp.float32)) * radius
-        theta = cp.random.random(n, dtype=cp.float32) * cp.float32(2.0 * math.pi)
-        self.pos = cp.empty((n, 2), dtype=cp.float32)
-        self.vel = cp.random.normal(0.0, 8.0, size=(n, 2)).astype(cp.float32)
-        self.pos[:, 0] = cp.float32(cx) + r * cp.cos(theta)
-        self.pos[:, 1] = cp.float32(cy) + r * cp.sin(theta)
+        r = xp.sqrt(rand_uniform(n)) * radius
+        theta = rand_uniform(n) * xp.float32(2.0 * math.pi)
+        self.pos = xp.empty((n, 2), dtype=xp.float32)
+        self.vel = rand_normal(8.0, (n, 2))
+        self.pos[:, 0] = xp.float32(cx) + r * xp.cos(theta)
+        self.pos[:, 1] = xp.float32(cy) + r * xp.sin(theta)
 
     def resize(self, width: int, height: int) -> None:
         sx = width / max(1, self.width)
         sy = height / max(1, self.height)
-        self.pos[:, 0] *= cp.float32(sx)
-        self.pos[:, 1] *= cp.float32(sy)
+        self.pos[:, 0] *= xp.float32(sx)
+        self.pos[:, 1] *= xp.float32(sy)
         self.width = width
         self.height = height
 
@@ -63,47 +98,47 @@ class ParticleSystem:
         if mode == 0:
             return
         mx, my = mouse_pos
-        mouse = cp.array([mx, my], dtype=cp.float32)
+        mouse = xp.array([mx, my], dtype=xp.float32)
         diff = mouse - self.pos
-        dist2 = cp.sum(diff * diff, axis=1) + cp.float32(36.0)
-        inv_dist = cp.reciprocal(cp.sqrt(dist2))
+        dist2 = xp.sum(diff * diff, axis=1) + xp.float32(36.0)
+        inv_dist = xp.reciprocal(xp.sqrt(dist2))
         direction = diff * inv_dist[:, None]
-        mag = cp.float32(self.mouse_strength * mode) / dist2
-        self.vel += direction * mag[:, None] * cp.float32(dt * 1300.0)
+        mag = xp.float32(self.mouse_strength * mode) / dist2
+        self.vel += direction * mag[:, None] * xp.float32(dt * 1300.0)
         # Add a tangential component so dragging creates whirlpool-like flow.
-        tangent = cp.stack((-direction[:, 1], direction[:, 0]), axis=1)
-        swirl = cp.float32(self.mouse_strength * 0.15 * mode) / (dist2 + cp.float32(120.0))
-        self.vel += tangent * swirl[:, None] * cp.float32(dt * 900.0)
+        tangent = xp.stack((-direction[:, 1], direction[:, 0]), axis=1)
+        swirl = xp.float32(self.mouse_strength * 0.15 * mode) / (dist2 + xp.float32(120.0))
+        self.vel += tangent * swirl[:, None] * xp.float32(dt * 900.0)
 
     def _apply_floor_effects(self, dt: float) -> None:
         floor_line = self.height - 1.0
-        depth = self.pos[:, 1] - cp.float32(floor_line - self.floor_band)
+        depth = self.pos[:, 1] - xp.float32(floor_line - self.floor_band)
         in_band = depth > 0.0
-        if not cp.any(in_band):
+        if not xp.any(in_band):
             return
 
         # Soft spring near floor: particles compress then rebound, like dense liquid.
-        push = cp.where(in_band, depth / cp.float32(self.floor_band), cp.float32(0.0))
-        self.vel[:, 1] -= push * cp.float32(self.floor_spring * dt)
+        push = xp.where(in_band, depth / xp.float32(self.floor_band), xp.float32(0.0))
+        self.vel[:, 1] -= push * xp.float32(self.floor_spring * dt)
 
         # Lateral drift keeps bottom particles slowly moving instead of freezing.
-        wave = cp.sin(self.pos[:, 0] * cp.float32(0.011) + cp.float32(self.sim_time * 1.9))
-        self.vel[:, 0] += cp.where(in_band, wave, cp.float32(0.0)) * cp.float32(40.0 * dt)
-        self.vel[:, 0] = cp.where(in_band, self.vel[:, 0] * cp.float32(self.floor_drag), self.vel[:, 0])
+        wave = xp.sin(self.pos[:, 0] * xp.float32(0.011) + xp.float32(self.sim_time * 1.9))
+        self.vel[:, 0] += xp.where(in_band, wave, xp.float32(0.0)) * xp.float32(40.0 * dt)
+        self.vel[:, 0] = xp.where(in_band, self.vel[:, 0] * xp.float32(self.floor_drag), self.vel[:, 0])
 
     def _apply_turbulence(self, dt: float) -> None:
         # Low-cost deterministic turbulence to avoid dead-looking motion.
-        tx = cp.sin(self.pos[:, 1] * cp.float32(0.018) + cp.float32(self.sim_time * 1.3))
-        ty = cp.cos(self.pos[:, 0] * cp.float32(0.016) + cp.float32(self.sim_time * 1.6))
-        self.vel[:, 0] += tx * cp.float32(self.turbulence * dt)
-        self.vel[:, 1] += ty * cp.float32(self.turbulence * 0.7 * dt)
+        tx = xp.sin(self.pos[:, 1] * xp.float32(0.018) + xp.float32(self.sim_time * 1.3))
+        ty = xp.cos(self.pos[:, 0] * xp.float32(0.016) + xp.float32(self.sim_time * 1.6))
+        self.vel[:, 0] += tx * xp.float32(self.turbulence * dt)
+        self.vel[:, 1] += ty * xp.float32(self.turbulence * 0.7 * dt)
 
     def clear_around(self, center: tuple[int, int], radius: float = 50.0) -> None:
         cx, cy = center
-        diff = self.pos - cp.array([cx, cy], dtype=cp.float32)
-        dist2 = cp.sum(diff * diff, axis=1)
-        keep = dist2 > cp.float32(radius * radius)
-        kept = int(cp.count_nonzero(keep).item())
+        diff = self.pos - xp.array([cx, cy], dtype=xp.float32)
+        dist2 = xp.sum(diff * diff, axis=1)
+        keep = dist2 > xp.float32(radius * radius)
+        kept = int(xp.count_nonzero(keep))
         if kept < 20_000:
             return
         self.pos = self.pos[keep]
@@ -119,18 +154,18 @@ class ParticleSystem:
         self._apply_turbulence(dt)
 
         if self.gravity_enabled:
-            self.vel[:, 1] += cp.float32(self.gravity * dt)
+            self.vel[:, 1] += xp.float32(self.gravity * dt)
 
         self._apply_floor_effects(dt)
 
-        speed = cp.sqrt(cp.sum(self.vel * self.vel, axis=1)) + cp.float32(1e-6)
-        too_fast = speed > cp.float32(self.max_speed)
-        if cp.any(too_fast):
-            scale = cp.where(too_fast, cp.float32(self.max_speed) / speed, cp.float32(1.0))
+        speed = xp.sqrt(xp.sum(self.vel * self.vel, axis=1)) + xp.float32(1e-6)
+        too_fast = speed > xp.float32(self.max_speed)
+        if xp.any(too_fast):
+            scale = xp.where(too_fast, xp.float32(self.max_speed) / speed, xp.float32(1.0))
             self.vel *= scale[:, None]
 
-        self.vel *= cp.float32(self.damping)
-        self.pos += self.vel * cp.float32(dt)
+        self.vel *= xp.float32(self.damping)
+        self.pos += self.vel * xp.float32(dt)
 
         x = self.pos[:, 0]
         y = self.pos[:, 1]
@@ -147,8 +182,8 @@ class ParticleSystem:
         y[top] = 0.0
         y[bottom] = self.height - 1
 
-        vx[left | right] *= cp.float32(-self.bounce)
-        vy[top | bottom] *= cp.float32(-self.bounce)
+        vx[left | right] *= xp.float32(-self.bounce)
+        vy[top | bottom] *= xp.float32(-self.bounce)
 
 
 class Renderer:
@@ -166,8 +201,8 @@ class Renderer:
         self.trail_surface = pygame.Surface((width, height), pygame.SRCALPHA)
 
     def draw(self, screen: pygame.Surface, ps: ParticleSystem, fps: float, paused: bool) -> None:
-        pos_cpu = cp.asnumpy(ps.pos)
-        vel_cpu = cp.asnumpy(ps.vel)
+        pos_cpu = to_host(ps.pos)
+        vel_cpu = to_host(ps.vel)
 
         canvas = np.zeros((self.height, self.width, 3), dtype=np.uint8)
         xy = np.rint(pos_cpu).astype(np.int32)
@@ -214,7 +249,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     pygame.init()
-    pygame.display.set_caption("FluidVibe MVP (GPU)")
+    pygame.display.set_caption(f"FluidVibe MVP ({'GPU' if GPU else 'CPU'})")
     screen = pygame.display.set_mode((args.width, args.height), pygame.RESIZABLE)
     clock = pygame.time.Clock()
 
@@ -250,7 +285,7 @@ def main() -> None:
                 elif e.key == pygame.K_SPACE:
                     paused = not paused
                 elif e.key in (pygame.K_PLUS, pygame.K_EQUALS):
-                    ps.reset(min(ps.count + 20_000, 500_000))
+                    ps.reset(min(ps.count + 20_000, 500_000 if GPU else CPU_MAX_PARTICLES * 2))
                 elif e.key == pygame.K_MINUS:
                     ps.reset(max(ps.count - 20_000, 20_000))
             elif e.type == pygame.MOUSEBUTTONDOWN:

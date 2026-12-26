@@ -20,6 +20,8 @@ matplotlib.rcParams["font.sans-serif"] = [
 ]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
+import cuda_setup  # noqa: F401  注册 pip 版 CUDA DLL，须在 cupy 之前
+
 try:
     import cupy as cp
 

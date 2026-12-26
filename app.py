@@ -8,9 +8,13 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+import cuda_setup  # noqa: F401  注册 pip 版 CUDA DLL，须在 cupy 之前
+
 try:
     import cupy as cp
 
+    # 真正跑一次随机数和逐元素核，确认 cuRAND / NVRTC 能加载，否则回退 CPU
+    float(cp.random.random(4, dtype=cp.float32).sum())
     CUDA_AVAILABLE = True
 except Exception:
     cp = None

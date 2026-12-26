@@ -3,6 +3,7 @@ import math
 import subprocess
 from dataclasses import dataclass
 
+import cuda_setup  # noqa: F401  注册 pip 版 CUDA DLL，须在 cupy 之前
 import cupy as cp
 import numpy as np
 import pygame
